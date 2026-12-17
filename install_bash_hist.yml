@@ -1,0 +1,227 @@
+---
+- name: Build and install bash-hist
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Repository and branch to build from.
+    # Override with:
+    #   ansible-playbook install_bash_hist.yml -e bash_hist_version=v0.2.0
+    bash_hist_repo: "https://github.com/networkabilityllc/bash-hist.git"
+    bash_hist_version: "main"
+
+    # Where the source and the private Rust toolchain live. The toolchain is
+    # installed with rustup into this folder only; nothing is added to any
+    # user's PATH or profile.
+    bash_hist_base: "/opt/bash-hist"
+    bash_hist_src: "{{ bash_hist_base }}/src"
+    bash_hist_rustup_home: "{{ bash_hist_base }}/rustup"
+    bash_hist_cargo_home: "{{ bash_hist_base }}/cargo"
+
+    bash_hist_install_path: "/usr/local/bin/bash-hist"
+
+    # Rebuild even when the source has not changed:
+    #   ansible-playbook install_bash_hist.yml -e bash_hist_force_build=true
+    bash_hist_force_build: false
+
+    # Import each user's existing ~/.bash_history into bash-hist once.
+    # bash-hist remembers what it has imported, so re-running is harmless.
+    bash_hist_import: true
+
+    # Timestamp format for bash's own history, set in the same .bashrc block.
+    bash_hist_timeformat: "%F %T  "
+
+  tasks:
+    - name: Verify supported operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == "Debian"
+        fail_msg: "This playbook currently supports Ubuntu and Debian only."
+
+    - name: Install build dependencies
+      ansible.builtin.apt:
+        name:
+          - acl
+          - build-essential
+          - ca-certificates
+          - curl
+          - git
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create bash-hist build directory
+      ansible.builtin.file:
+        path: "{{ bash_hist_base }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Clone or update bash-hist source
+      ansible.builtin.git:
+        repo: "{{ bash_hist_repo }}"
+        dest: "{{ bash_hist_src }}"
+        version: "{{ bash_hist_version }}"
+        force: true
+      register: bash_hist_git
+
+    # Distribution Rust packages are often too old for this project
+    # (it uses the 2024 edition), so a current stable toolchain is installed
+    # with rustup into bash_hist_base.
+    - name: Check for the bash-hist Rust toolchain
+      ansible.builtin.stat:
+        path: "{{ bash_hist_cargo_home }}/bin/cargo"
+      register: bash_hist_cargo
+
+    - name: Install Rust toolchain with rustup
+      when: not bash_hist_cargo.stat.exists
+      block:
+        - name: Create temporary rustup directory
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: rustup-
+          register: bash_hist_rustup_temp
+
+        - name: Download rustup installer
+          ansible.builtin.get_url:
+            url: "https://sh.rustup.rs"
+            dest: "{{ bash_hist_rustup_temp.path }}/rustup-init.sh"
+            mode: "0755"
+
+        - name: Run rustup installer
+          ansible.builtin.command:
+            cmd: >-
+              sh {{ bash_hist_rustup_temp.path }}/rustup-init.sh
+              -y --profile minimal --default-toolchain stable --no-modify-path
+          environment:
+            RUSTUP_HOME: "{{ bash_hist_rustup_home }}"
+            CARGO_HOME: "{{ bash_hist_cargo_home }}"
+          changed_when: true
+
+        - name: Remove temporary rustup directory
+          ansible.builtin.file:
+            path: "{{ bash_hist_rustup_temp.path }}"
+            state: absent
+
+    - name: Update Rust toolchain
+      ansible.builtin.command:
+        cmd: "{{ bash_hist_cargo_home }}/bin/rustup update stable --no-self-update"
+      environment:
+        RUSTUP_HOME: "{{ bash_hist_rustup_home }}"
+        CARGO_HOME: "{{ bash_hist_cargo_home }}"
+      register: bash_hist_rustup_update
+      changed_when: "'updated' in bash_hist_rustup_update.stdout"
+      when: bash_hist_cargo.stat.exists
+
+    - name: Check for an installed bash-hist binary
+      ansible.builtin.stat:
+        path: "{{ bash_hist_install_path }}"
+      register: bash_hist_installed
+
+    - name: Determine whether a build is required
+      ansible.builtin.set_fact:
+        bash_hist_build_required: >-
+          {{
+            bash_hist_force_build | bool
+            or bash_hist_git.changed
+            or not bash_hist_installed.stat.exists
+          }}
+
+    - name: Build bash-hist
+      ansible.builtin.command:
+        cmd: "{{ bash_hist_cargo_home }}/bin/cargo build --release --locked"
+        chdir: "{{ bash_hist_src }}"
+      environment:
+        RUSTUP_HOME: "{{ bash_hist_rustup_home }}"
+        CARGO_HOME: "{{ bash_hist_cargo_home }}"
+        PATH: "{{ bash_hist_cargo_home }}/bin:{{ ansible_env.PATH }}"
+      changed_when: true
+      when: bash_hist_build_required | bool
+
+    - name: Install bash-hist binary
+      ansible.builtin.copy:
+        src: "{{ bash_hist_src }}/target/release/bash-hist"
+        dest: "{{ bash_hist_install_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+        remote_src: true
+      when: bash_hist_build_required | bool
+
+    - name: Verify bash-hist installation
+      ansible.builtin.command:
+        cmd: "{{ bash_hist_install_path }} --version"
+      register: bash_hist_version_output
+      changed_when: false
+
+    - name: Display installed bash-hist version
+      ansible.builtin.debug:
+        msg: "{{ bash_hist_version_output.stdout }}"
+
+    # Same user discovery as update_new.yml: every directory under /home,
+    # plus root, plus /etc/skel for users created later.
+    - name: Get list of interactive user homes
+      ansible.builtin.find:
+        paths: /home
+        file_type: directory
+        recurse: false
+      register: bash_hist_user_dirs
+
+    - name: Set existing user and root home directory list
+      ansible.builtin.set_fact:
+        bash_hist_homes: "{{ bash_hist_user_dirs.files | map(attribute='path') | list + ['/root'] }}"
+
+    - name: Set shell configuration home directory list
+      ansible.builtin.set_fact:
+        bash_hist_shell_homes: "{{ bash_hist_homes + ['/etc/skel'] }}"
+
+    # The block goes at the end of .bashrc so its Ctrl+R binding is loaded
+    # after the fzf key bindings from update_new.yml and replaces fzf's Ctrl+R.
+    # Run update_new.yml before this playbook on new systems.
+    - name: Configure bash-hist in .bashrc for existing users, root, and skel
+      ansible.builtin.blockinfile:
+        path: "{{ item }}/.bashrc"
+        create: true
+        owner: "{{ 'root' if item in ['/root', '/etc/skel'] else (item | basename) }}"
+        group: "{{ 'root' if item in ['/root', '/etc/skel'] else (item | basename) }}"
+        mode: "0644"
+        insertafter: EOF
+        marker: "# {mark} ANSIBLE MANAGED BLOCK - bash-hist"
+        block: |
+          export HISTTIMEFORMAT='{{ bash_hist_timeformat }}'
+          if command -v bash-hist >/dev/null 2>&1; then
+              eval "$(bash-hist init bash)"
+          fi
+      loop: "{{ bash_hist_shell_homes }}"
+
+    - name: Look up user accounts
+      ansible.builtin.getent:
+        database: passwd
+      when: bash_hist_import | bool
+
+    - name: Check for existing bash history files
+      ansible.builtin.stat:
+        path: "{{ item }}/.bash_history"
+      loop: "{{ bash_hist_homes }}"
+      register: bash_hist_histories
+      when: bash_hist_import | bool
+
+    - name: Import existing bash history into bash-hist
+      ansible.builtin.command:
+        cmd: "{{ bash_hist_install_path }} import {{ item.stat.path }}"
+      become: true
+      become_user: "{{ 'root' if item.item == '/root' else (item.item | basename) }}"
+      environment:
+        HOME: "{{ item.item }}"
+      loop: "{{ bash_hist_histories.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: bash_hist_import_result
+      changed_when: "'already imported' not in bash_hist_import_result.stdout"
+      when:
+        - bash_hist_import | bool
+        - item.stat is defined
+        - item.stat.exists
+        - (('root' if item.item == '/root' else (item.item | basename)) in ansible_facts.getent_passwd)
