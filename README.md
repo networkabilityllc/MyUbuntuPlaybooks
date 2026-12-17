@@ -67,6 +67,27 @@ Tested on:
 - Debian 13 (Trixie)
 - Raspberry Pi OS (Debian-based)
 
+### install_bash_hist.yml
+
+Builds and installs [bash-hist](https://github.com/networkabilityllc/bash-hist), a full-screen, searchable Bash history browser on Ctrl+R backed by a SQLite database.
+
+Features:
+
+- Installs build dependencies (build-essential, git, curl, acl)
+- Clones or updates the bash-hist repository in /opt/bash-hist/src
+- Installs a current stable Rust toolchain with rustup in /opt/bash-hist (not added to any user's PATH)
+- Builds and installs /usr/local/bin/bash-hist, rebuilding only when the source changes
+- Adds a managed bash-hist block to .bashrc for existing users, root, and /etc/skel, which sets HISTTIMEFORMAT and replaces fzf's Ctrl+R with bash-hist
+- Imports each user's existing ~/.bash_history once
+
+Run update_new.yml first on new systems, so the bash-hist block comes after the fzf block and its Ctrl+R binding wins.
+
+Variables:
+
+- bash_hist_version: branch or tag to build (default main)
+- bash_hist_force_build: rebuild even when the source is unchanged (default false)
+- bash_hist_import: import existing history (default true)
+
 ## Usage
 
 ### Install Ansible
@@ -104,6 +125,18 @@ ansible-playbook -i inventory docker_install.yml --become
 Installs Portainer Community Edition.
 ```
 ansible-playbook -i inventory install_portainer.yml --become
+```
+
+### Run install_bash_hist.yml
+
+Builds and installs bash-hist. Open a new shell afterwards.
+```
+ansible-playbook -i inventory install_bash_hist.yml --become
+```
+
+Force a rebuild:
+```
+ansible-playbook -i inventory install_bash_hist.yml --become -e bash_hist_force_build=true
 ```
 
 ## License
